@@ -1,0 +1,268 @@
+namespace bloodshot
+
+// Coordinates everywhere before the final resize are source pixels, with
+// half-open bounds. All mutations affect only the cropped working buffer.
+priv fn offset(x: i64, y: i64, w: i64) -> u64 { ((y * w + x) * 4).to_u64() }
+
+priv fn blend(a: u32, b: u32, t: u32) -> u32 {
+    let v = 256 - t
+    let rb = (((a & 0xff00ff) * v + (b & 0xff00ff) * t + 0x800080) >> 8) & 0xff00ff
+    let g = (((a & 0xff00) * v + (b & 0xff00) * t + 0x8000) >> 8) & 0xff00
+    if t == 255 { b } else if t == 0 { a } else { rb | g }
+}
+
+priv fn rgb(p: [u8], i: u64) -> u32 {
+    (p[i].to_u32() << 16) | (p[i+1].to_u32() << 8) | p[i+2].to_u32()
+}
+
+priv fn put(mut p: Vec<u8>, i: u64, color: u32) {
+    p[i] = ((color >> 16) & 255).to_u8()
+    p[i+1] = ((color >> 8) & 255).to_u8()
+    p[i+2] = (color & 255).to_u8()
+    p[i+3] = 255
+}
+
+@derive(Copy)
+priv struct Bounds { l: i64, t: i64, r: i64, b: i64 }
+
+priv fn clipped(a: Bounds, w: i64, h: i64, margin: i64) -> Bounds {
+    Bounds { l: std.num.max(a.l-margin, 0), t: std.num.max(a.t-margin, 0),
+        r: std.num.min(a.r+margin, w), b: std.num.min(a.b+margin, h) }
+}
+
+priv fn solid(mut p: Vec<u8>, w: i64, a: Bounds, color: u32) {
+    for y in a.t..a.b {
+        for x in a.l..a.r { put(mut p, offset(x,y,w), color) }
+    }
+}
+
+priv fn mosaic(mut p: Vec<u8>, w: i64, a: Bounds, size: i64) {
+    let y = a.t
+    while y < a.b {
+        let x = a.l
+        while x < a.r {
+            let block = Bounds { l:x, t:y, r:std.num.min(x+size,a.r), b:std.num.min(y+size,a.b) }
+            let color = rgb(p, offset((x+block.r)/2, (y+block.b)/2,w))
+            solid(mut p, w, block, color)
+            x += size
+        }
+        y += size
+    }
+}
+
+// Sliding box sums. Edges are clipped to the selected region, so no
+// unselected content enters the blur.
+priv fn blur_axis(mut p: Vec<u8>, start: u64, step: u64, length: i64, radius: i64, mut scan: Vec<u8>) {
+    for c in 0..3u64 {
+        let total: i64 = 0
+        for i in 0..length {
+            let v = p[start+i.to_u64()*step+c]
+            scan[i.to_u64()] = v
+            if i < radius { total += v.to_i64() }
+        }
+        for i in 0..length {
+            if i+radius < length { total += scan[(i+radius).to_u64()].to_i64() }
+            if i > radius { total -= scan[(i-radius-1).to_u64()].to_i64() }
+            let count = std.num.min(length,i+radius+1)-std.num.max(0i64,i-radius)
+            p[start+i.to_u64()*step+c] = (total/count).to_u8()
+        }
+    }
+}
+
+priv fn soften(mut p: Vec<u8>, w: i64, a: Bounds, radius: i64) {
+    let scan: Vec<u8> = Vec.filled(std.num.max(a.r-a.l,a.b-a.t).to_u64(),0)
+    for y in a.t..a.b { blur_axis(mut p,offset(a.l,y,w),4,a.r-a.l,radius,mut scan) }
+    for x in a.l..a.r { blur_axis(mut p,offset(x,a.t,w),4*w.to_u64(),a.b-a.t,radius,mut scan) }
+}
+
+priv fn letters(mut p: Vec<u8>, w: i64, a: Bounds, clip: Bounds, m: Mark) {
+    let .Ok(compressed) = try std.enc.base64_decode_vec(LETTERS,.Standard) else { return }
+    let .Ok(atlas) = try std.compress.deflate.inflate_raw(compressed,258048) else { return }
+    let glyphs: Vec<u64> = []
+    for c in m.text.chars() {
+        let code: u32 = c
+        glyphs.push(if code >= 32 && code < 256 { code.to_u64()-32 } else { 31 })
+    }
+    if glyphs.is_empty() { return }
+    for y in clip.t..clip.b {
+        let row = ((y-a.t)*48/(a.b-a.t)).to_u64()
+        for x in clip.l..clip.r {
+            let col = (x-a.l).to_u64()*24*glyphs.len()/(a.r-a.l).to_u64()
+            let alpha = atlas[glyphs[col/24]*1152 + row*24 + col%24].to_u32()
+            let i = offset(x,y,w)
+            let color = blend(rgb(p,i),m.color,alpha)
+            put(mut p,i,color)
+        }
+    }
+}
+
+priv fn paint(mut p: Vec<u8>, e: Edit, m: Mark) {
+    let l = std.num.min(m.x,m.x2)-e.x
+    let t = std.num.min(m.y,m.y2)-e.y
+    let r = std.num.max(m.x,m.x2)-e.x
+    let b = std.num.max(m.y,m.y2)-e.y
+    let a = Bounds { l,t,r:std.num.max(r,l+1),b:std.num.max(b,t+1) }
+    let line = m.kind == "line" || m.kind == "arrow"
+    let s = std.num.clamp(m.size,1,128)
+    let clip = clipped(a,e.w,e.h,if line { 4*s } else { 0 })
+    if clip.r <= clip.l || clip.b <= clip.t { return }
+    if m.kind == "redact" { solid(mut p,e.w,clip,0); return }
+    if m.kind == "pixel" { mosaic(mut p,e.w,clip,2*s+2); return }
+    if m.kind == "blur" { soften(mut p,e.w,clip,s); return }
+    if m.kind == "text" { letters(mut p,e.w,a,clip,m); return }
+    let dx = (m.x2-m.x).to_f64()
+    let dy = (m.y2-m.y).to_f64()
+    if dx == 0.0 && dy == 0.0 && line { return }
+    let len = std.f64.sqrt(dx*dx+dy*dy)
+    let head = std.f64.min(len*0.6,s.to_f64()*4.5)
+    let rx = (a.r-l).to_f64()*0.5
+    let ry = (a.b-t).to_f64()*0.5
+    let ix = std.f64.max(0.01,rx-s.to_f64())
+    let iy = std.f64.max(0.01,ry-s.to_f64())
+    for y in clip.t..clip.b {
+        for x in clip.l..clip.r {
+            let alpha: u32 = 255
+            if line {
+                let px = (x+e.x-m.x2).to_f64()
+                let py = (y+e.y-m.y2).to_f64()
+                let u = -(px*dx+py*dy)/len
+                let v = std.f64.abs(px*dy-py*dx)/len
+                let arrow = m.kind == "arrow" && u >= 0.0 && u <= head && v <= u*0.5
+                if !arrow {
+                    if u < 0.0 || u > len { continue }
+                    alpha = (std.num.clamp((s.to_f64()+1.0)*0.5-v,0.0,1.0)*255.0).to_u32()
+                }
+            } else if m.kind == "ellipse" {
+                let u = (x-l).to_f64()+0.5-rx
+                let v = (y-t).to_f64()+0.5-ry
+                if u*u/(rx*rx)+v*v/(ry*ry) > 1.0 { continue }
+                if ix > 0.01 && iy > 0.01 && u*u/(ix*ix)+v*v/(iy*iy) < 1.0 { continue }
+            } else if m.kind == "rect" {
+                if x >= l+s && x < r-s && y >= t+s && y < b-s { continue }
+            } else { alpha = 100 }
+            if alpha == 0 { continue }
+            let i = offset(x,y,e.w)
+            let color = blend(rgb(p,i),m.color,alpha)
+            put(mut p,i,color)
+        }
+    }
+}
+
+priv fn crop_pixels(src: image.Image, e: Edit) -> image.Image {
+    let n = (e.w*4).to_u64()
+    let p: Vec<u8> = Vec.filled(n*e.h.to_u64(),0)
+    for y in 0..e.h {
+        let start = y.to_u64()*n
+        p.copy_from_slice(start, src.pixels, offset(e.x,e.y+y,src.w.to_i64()),n)
+        for x in 0..e.w {
+            let i = start+x.to_u64()*4
+            if p[i+3] != 255 {
+                let t = ((x+y)*255/(e.w+e.h)).to_u32()
+                let color = blend(blend(e.bg,e.end,t),rgb(p,i),p[i+3].to_u32())
+                put(mut p,i,color)
+            }
+        }
+    }
+    // Redact before filters or resampling can carry a secret outside
+    // the rectangle. Reapply last so overlapping marks cannot obscure it.
+    for m in e.marks { if m.kind == "redact" { paint(mut p,e,m) } }
+    for m in e.marks { if m.kind != "redact" { paint(mut p,e,m) } }
+    for m in e.marks { if m.kind == "redact" { paint(mut p,e,m) } }
+    image.Image { w:e.w.to_u32(), h:e.h.to_u32(), pixels:move p }
+}
+
+priv fn scaled(move crop: image.Image, e: Edit) -> image.Image {
+    if e.w == e.width && e.h == e.height { return move crop }
+    if (try image.resize(crop,e.width.to_u32(),e.height.to_u32())) is .Ok(resized) { move resized } else {
+        // Extremely anisotropic images can exceed the Lanczos plan budget.
+        let p: Vec<u8> = Vec.filled((e.width*e.height*4).to_u64(),0)
+        for y in 0..e.height {
+            for x in 0..e.width {
+                let i = offset(x*e.w/e.width,y*e.h/e.height,e.w)
+                put(mut p,offset(x,y,e.width),rgb(crop.pixels,i))
+            }
+        }
+        image.Image { w:e.width.to_u32(), h:e.height.to_u32(), pixels:move p }
+    }
+}
+
+priv fn bar(x: i64, y: i64, h: i64) -> u32 {
+    let colors = [0xff6058u32,0xffbd44u32,0x27c840u32]
+    let r = h.to_f64()*0.175
+    for j in 0..3u64 {
+        let dx = x.to_f64()+0.5-(j.to_f64()+1.0)*h.to_f64()*0.56
+        let dy = y.to_f64()+0.5-h.to_f64()*0.5
+        if dx*dx+dy*dy <= r*r { return colors[j] }
+    }
+    0x28282d
+}
+
+priv fn outside(x: i64, y: i64, w: i64, h: i64, r: i64) -> f64 {
+    let dx = std.num.max(0i64,r-std.num.min(x,w-1-x)).to_f64()
+    let dy = std.num.max(0i64,r-std.num.min(y,h-1-y)).to_f64()
+    std.f64.sqrt(dx*dx+dy*dy)-r.to_f64()
+}
+
+priv fn decorate(move pic: image.Image, e: Edit) -> image.Image {
+    let pad = e.padding
+    let h = e.height+e.frame
+    let w = e.width
+    let radius = std.num.min(e.radius,std.num.min(w,h)/2)
+    if pad == 0 && radius == 0 && e.frame == 0 { return move pic }
+    let ow = w+2*pad
+    let oh = h+2*pad
+    let p: Vec<u8> = Vec.filled((ow*oh*4).to_u64(),0)
+    for y in 0..oh {
+        let v = y-pad
+        let fast = v >= e.frame+radius && v < h-radius
+        if fast {
+            p.copy_from_slice(offset(pad,y,ow),pic.pixels,offset(0,v-e.frame,w),(w*4).to_u64())
+        }
+        let x: i64 = 0
+        while x < ow {
+            if fast && x == pad { x += w; continue }
+            let u = x-pad
+            let d = outside(u,v,w,h,radius)
+            let t = ((x+y)*255/(ow+oh-2)).to_u32()
+            let color = blend(e.bg,e.end,t)
+            if e.shadow > 0 && d > 0.0 {
+                let dist = outside(u,v-e.shadow/4,w,h,radius)
+                let falloff = std.num.clamp(1.0-dist/e.shadow.to_f64(),0.0,1.0)
+                color = blend(color,0,(falloff*falloff*110.0).to_u32())
+            }
+            if d < 1.0 && u >= 0 && u < w && v >= 0 && v < h {
+                let fg = if v < e.frame { bar(u,v,e.frame) } else { rgb(pic.pixels,offset(u,v-e.frame,w)) }
+                color = blend(color,fg,(std.num.clamp(1.0-d,0.0,1.0)*255.0).to_u32())
+            }
+            put(mut p,offset(x,y,ow),color)
+            x += 1
+        }
+    }
+    image.Image { w:ow.to_u32(), h:oh.to_u32(), pixels:move p }
+}
+
+/// Render a validated edit into a fresh, opaque RGBA image.
+pub fn render(src: image.Image, state: Edit) -> image.Image {
+    let crop = crop_pixels(src,state)
+    let pic = scaled(move crop,state)
+    // Keep redaction edges solid black after Lanczos filtering, including
+    // partially covered destination pixels. Clip before integer division.
+    if state.w != state.width || state.h != state.height {
+        for m in state.marks {
+            if m.kind != "redact" { continue }
+            let l = std.num.min(m.x,m.x2)-state.x
+            let t = std.num.min(m.y,m.y2)-state.y
+            let r = std.num.max(std.num.max(m.x,m.x2)-state.x,l+1)
+            let b = std.num.max(std.num.max(m.y,m.y2)-state.y,t+1)
+            let a = clipped(Bounds { l,t,r,b },state.w,state.h,0)
+            if a.l >= a.r || a.t >= a.b { continue }
+            let dst = Bounds {
+                l:a.l*state.width/state.w, t:a.t*state.height/state.h,
+                r:(a.r*state.width+state.w-1)/state.w,
+                b:(a.b*state.height+state.h-1)/state.h,
+            }
+            solid(mut pic.pixels,state.width,dst,0)
+        }
+    }
+    decorate(move pic,state)
+}

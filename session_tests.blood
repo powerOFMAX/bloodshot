@@ -1,0 +1,70 @@
+namespace bloodshot
+
+test "viewport selection feedback is excluded from a flattened export" {
+    let s = Studio {}
+    let src = image.Image { w: 40,h: 30,pixels: Vec.filled(4800,255) }
+    let edit = fresh(40,30)
+    edit.marks.push(Mark { kind:"redact",x:5,y:5,x2:22,y2:18 })
+    install(mut s,Document { src:move src,edit:move edit })
+    flatten(mut s)
+    s.selected = 0
+    s.area = ui.Size { w:80.0,h:60.0 }
+    let before = encode(s.output,false)?
+    let pic = preview(mut s)
+    assert pic.pixels != s.output.pixels
+    assert before == encode(s.output,false)?
+    adjust(mut s,"zoom+")
+    let detail = preview(mut s)
+    assert detail.w == 32 && detail.h == 24
+    assert s.ox == 4 && s.oy == 3
+}
+
+test "project validation rejects impossible bounds and retains the current image" {
+    let s = Studio {}
+    let src = image.Image { w:1,h:1,pixels:[12,24,36,255] }
+    open_bytes(mut s,encode(src,false)?)
+    assert s.src.w == 1
+    let bad = fresh(1,1)
+    bad.x = std.i64.MAX
+    let bytes = pack(src,bad)?
+    assert (try unpack(bytes)).is_err()
+    open_bytes(mut s,bytes)
+    assert s.src.pixels == src.pixels
+    assert s.status == "Invalid project"
+    bad.x = 0
+    bad.width = 16384
+    bad.height = 16384
+    assert !valid(bad,1,1)
+}
+
+test "crop gesture maps a reverse drag through title bar and zoom" {
+    let s = Studio {}
+    s.src = image.Image { w:100,h:100,pixels:Vec.filled(40000,255) }
+    s.history.edit = fresh(100,100)
+    s.history.edit.frame = 20
+    s.history.edit.padding = 10
+    s.tool = "crop"
+    s.scale = 2.0
+    gesture(mut s,ui.DragEvent { kind:.End,start_x:160.0,start_y:220.0,x:60.0,y:100.0,
+        dx:-100.0,dy:-120.0,rect:ui.Rect.new(0.0,0.0,240.0,280.0) })
+    let e = s.history.edit
+    assert e.x == 20 && e.y == 20 && e.w == 50 && e.h == 60
+}
+
+test "exact width preserves aspect and cancelling close preserves edits" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let s = Studio {}
+        s.src = image.Image { w:100,h:50,pixels:Vec.filled(20000,255) }
+        s.history.edit = fresh(100,50)
+        update(mut s,.Width("1200"))
+        update(mut s,.Action("apply"))
+        assert s.history.edit.height == 600 && s.modified
+        update(mut s,.Action("quit"))
+        assert !s.quit && s.pending == "quit"
+        update(mut s,.Action("cancel"))
+        assert s.modified && s.pending.is_empty()
+        update(mut s,.Action("quit"))
+        update(mut s,.Action("discard"))
+        assert s.quit
+    }
+}

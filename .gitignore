@@ -1,0 +1,4 @@
+/BloodShot
+.DS_Store
+*.shot
+!/examples/demo.shot

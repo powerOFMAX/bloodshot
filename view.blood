@@ -1,0 +1,242 @@
+namespace bloodshot
+
+priv fn ink(c:u32) -> ui.Color {
+    ui.Color.srgb(((c>>16)&255).to_u8(),((c>>8)&255).to_u8(),(c&255).to_u8(),1.0)
+}
+
+@derive(Copy)
+priv struct Palette {
+    panel:ui.StyleId, mat:ui.StyleId, text:ui.StyleId, muted:ui.StyleId,
+    button:ui.StyleId, accent:ui.StyleId, title:ui.StyleId, brand:ui.StyleId,
+}
+
+priv fn palette(mut v:ui.View<Msg>, light:bool) -> Palette {
+    let fg = ink(if light { 0x17181c } else { 0xf7f7fa })
+    let muted = ink(if light { 0x585965 } else { 0xb1b1be })
+    let panel = ink(if light { 0xffffff } else { 0x202126 })
+    let mat = ink(if light { 0xe9eaef } else { 0x121317 })
+    let normal = ui.Style { color:.Some(fg),font:ui.Font { size_pt:13.0 } }
+    let button = ui.Style {
+        bg:.Some(ink(if light { 0xf0f0f4 } else { 0x303138 })),
+        hover_bg:.Some(ink(if light { 0xe0e1e9 } else { 0x40414b })),
+        radius:7.0, pad:ui.Insets.xy(11.0,7.0), ..normal
+    }
+    Palette {
+        panel:v.style(ui.Style { bg:.Some(panel) }),
+        mat:v.style(ui.Style { bg:.Some(mat),clip_children:true }),
+        text:v.style(normal),
+        muted:v.style(ui.Style { color:.Some(muted),font:ui.Font { size_pt:12.0 } }),
+        title:v.style(ui.Style { font:ui.Font { size_pt:24.0 },..normal }),
+        brand:v.style(ui.Style { font:ui.Font { size_pt:17.0 },..normal }),
+        button:v.style(button),
+        accent:v.style(ui.Style { bg:.Some(ink(0xcf123e)),hover_bg:.Some(ink(0xe41b4c)),color:.Some(ink(0xffffff)),..button }),
+    }
+}
+
+priv fn btn(mut v:ui.View<Msg>,p:Palette,key:str,label:str) {
+    v.button_styled(key,label,p.button,.Action(key.clone()))
+}
+
+priv fn tool(mut v:ui.View<Msg>,p:Palette,s:Studio,key:str,label:str) {
+    let active = key == s.tool
+    let color = ink(if active { 0xffffff } else if s.light { 0x343542 } else { 0xd4d5dd })
+    let style = v.style(ui.Style {
+        radius:7.0,
+        bg:.Some(ink(if active { 0xcf123e } else if s.light { 0xffffff } else { 0x202126 })),
+        hover_bg:.Some(ink(if active { 0xe4184c } else if s.light { 0xf1f1f5 } else { 0x303138 })),
+    })
+    v.row(key,ui.Box { style,h:.Fixed { pt:35.0 },align:.Center,gap:10.0,pad:ui.Insets.xy(9.0,0.0) }) { mut v =>
+        v.canvas("icon",ui.Size { w:18.0,h:18.0 }) { mut c,_time => glyph(mut c,key,color) }
+        v.label_styled(label,if active { v.style(ui.Style { color:.Some(color),font:ui.Font { size_pt:13.0 } }) } else { p.text })
+    }
+    v.on_click(.Tool(key.clone()))
+    v.describe_click_label(label)
+}
+
+priv fn strip() -> ui.Box { ui.Box { gap:6.0, align:.Center } }
+
+priv fn stepper(mut v:ui.View<Msg>,p:Palette,key:str,label:str,n:i64) {
+    v.row(key,strip()) { mut v =>
+        v.text_box("prop",label,.Fill,.Hug,p.text)
+        btn(mut v,p,"$key-","−")
+        v.label_styled("$n",p.text)
+        btn(mut v,p,"$key+","+")
+    }
+}
+
+priv fn swatch(mut v:ui.View<Msg>,c:u32,current:u32) {
+    let style = v.style(ui.Style { radius:14.0,bg:.Some(ink(c)),pad:ui.Insets.zero(),
+        border_w:if c == current { 3.0 } else if c == 0xffffff { 1.0 } else { 0.0 },border:.Some(ink(if c == 0xffffff && c != current { 0x92939a } else if c == 0xffffff { 0xcc1542 } else { 0xffffff })) })
+    v.button_box("c$c","",.Fixed { pt:27.0 },.Fixed { pt:27.0 },style,.Color(c))
+}
+
+priv fn inspector(mut v:ui.View<Msg>,s:Studio,p:Palette) {
+    let e = s.history.edit
+    v.scroll("inspector",ui.Box { w:.Fixed { pt:246.0 },h:.Fill,style:p.panel }) { mut v =>
+        v.col("properties",ui.Box { pad:ui.Insets.all(16.0),gap:10.0 }) { mut v =>
+            if selected(s) {
+                let m = e.marks[s.selected.to_u64()]
+                v.label_styled("Selected  /  ${m.kind}",p.brand)
+                v.row("selection",strip()) { mut v =>
+                    btn(mut v,p,"delete","Delete")
+                    v.button_styled("resize","Resize",if s.tool == "resize" { p.accent } else { p.button },.Tool("resize"))
+                }
+            } else { v.label_styled("Annotation",p.brand) }
+            if s.tool == "text" || (selected(s) && e.marks[s.selected.to_u64()].kind == "text") {
+                v.field("note","Annotation",s.label,ui.FieldSpec { style:p.button }) { move t => Msg.Label(move t) }
+            }
+            if s.tool == "blur" || s.tool == "pixel" { v.label_styled("For privacy, use Redact.",p.text) }
+            if s.tool == "redact" { v.label_styled("Opaque on export only",p.text) }
+            v.row("colors",strip()) { mut v =>
+                swatch(mut v,0xff244d,s.color)
+                swatch(mut v,0xffb629,s.color)
+                swatch(mut v,0x39cc94,s.color)
+                swatch(mut v,0x4c97ff,s.color)
+                swatch(mut v,0xffffff,s.color)
+                swatch(mut v,0x11131b,s.color)
+            }
+            stepper(mut v,p,"stroke","Size",s.size)
+            v.label_styled("Backdrop",p.brand)
+            v.row("gradient",strip()) { mut v =>
+                btn(mut v,p,"ember","Ember")
+                btn(mut v,p,"dusk","Dusk")
+                btn(mut v,p,"solid","Solid")
+            }
+            v.row("presets",strip()) { mut v =>
+                btn(mut v,p,"auto","Auto frame")
+                btn(mut v,p,"plain","Plain")
+            }
+            stepper(mut v,p,"padding","Padding",e.padding)
+            stepper(mut v,p,"corner","Corners",e.radius)
+            stepper(mut v,p,"shadow","Shadow",e.shadow)
+            v.button_box("frame",if e.frame > 0 { "Remove title bar" } else { "Add title bar" },.Fill,.Fixed { pt:32.0 },p.button,.Action("frame"))
+            v.label_styled("Output",p.brand)
+            stepper(mut v,p,"scale","Width",e.width)
+            v.row("exact",strip()) { mut v =>
+                v.field("pixels","Width in pixels",s.width_entry,ui.FieldSpec { style:p.button }) { move t => Msg.Width(move t) }
+                btn(mut v,p,"apply","Apply")
+            }
+            v.row("widths",strip()) { mut v =>
+                btn(mut v,p,"original","1:1")
+                btn(mut v,p,"1200","1200")
+                btn(mut v,p,"1600","1600")
+            }
+            v.label_styled("Projects include the original.",p.muted)
+        }
+    }
+}
+
+priv fn shortcuts(mut v:ui.View<Msg>) {
+    let mod = ui.Mods { cmd:true }
+    v.key(.Char { ch:111 },mod,.Action("open"))
+    v.key(.Char { ch:118 },mod,.Action("paste"))
+    v.key(.Char { ch:99 },mod,.Action("copy"))
+    v.key(.Char { ch:115 },mod,.Action("shot"))
+    v.key(.Char { ch:101 },mod,.Action("png"))
+    v.key(.Char { ch:122 },mod,.Action("undo"))
+    v.key(.Char { ch:122 },ui.Mods { cmd:true,shift:true },.Action("redo"))
+    v.key(.Char { ch:48 },mod,.Action("fit"))
+    v.key(.Delete,ui.Mods {},.Action("delete"))
+    v.key(.Backspace,ui.Mods {},.Action("delete"))
+    v.key(.Escape,ui.Mods {},.Tool("select"))
+    v.key(.Hotkey { id:1 },ui.Mods {},.Action("region"))
+}
+
+// AppKit draws the three window controls over Blood's full-size content.
+// Use logical points so Retina scaling also scales the reserved area.
+priv fn header_padding(full_size_mac: bool) -> ui.Insets {
+    ui.Insets { left: if full_size_mac { 92.0 } else { 16.0 }, right:16.0, top:12.0, bottom:12.0 }
+}
+
+test "header clears native window controls on Apple desktop" {
+    let mac = header_padding(true)
+    assert mac.left >= 88.0
+    assert mac.right == 16.0
+    assert header_padding(false) == ui.Insets.xy(16.0,12.0)
+}
+
+priv fn draw(_id:u8,s:Studio,mut v:ui.View<Msg>) {
+    let p = palette(mut v,s.light)
+    let loaded = s.src.w != 0
+    shortcuts(mut v)
+    v.col("studio",ui.Box { h:.Fill,style:p.panel }) { mut v =>
+        v.row("top",ui.Box { pad:header_padding(std.os.macos()),..strip() }) { mut v =>
+            v.canvas("brand",ui.Size { w:18.0,h:18.0 }) { mut c,_time => glyph(mut c,"logo",ink(0xff2856)) }
+            v.label_styled("BloodShot   ",p.brand)
+            btn(mut v,p,"open","Open")
+            if std.os.macos() {
+                btn(mut v,p,"paste","Paste")
+                btn(mut v,p,"region","Region")
+                btn(mut v,p,"window","Window")
+                btn(mut v,p,"full","Screen")
+            }
+            v.text_box("spacer","",.Fill,.Hug,p.muted)
+            btn(mut v,p,"theme",if s.light { "Dark" } else { "Light" })
+            if loaded {
+                btn(mut v,p,"shot","Save project")
+                if std.os.macos() { btn(mut v,p,"copy","Copy") }
+                btn(mut v,p,"jpg","JPEG")
+                v.button_styled("png","Export PNG",p.accent,.Action("png"))
+            }
+        }
+        if !s.pending.is_empty() {
+            v.col("warning",ui.Box { h:.Fill,align:.Center,justify:.Center,gap:16.0,style:p.mat }) { mut v =>
+                v.label_styled("Discard unsaved edits?",p.title)
+                v.label_styled("Cancel to save a private project first.",p.muted)
+                v.row("choices",ui.Box { w:.Hug,..strip() }) { mut v =>
+                    btn(mut v,p,"cancel","Cancel")
+                    v.button_styled("discard","Discard edits",p.accent,.Action("discard"))
+                }
+            }
+        } else if loaded {
+            v.row("body",ui.Box { h:.Fill }) { mut v =>
+                v.scroll("tools",ui.Box { w:.Fixed { pt:144.0 },h:.Fill }) { mut v =>
+                    v.col("rail",ui.Box { pad:ui.Insets.all(10.0),gap:6.0 }) { mut v =>
+                        v.label_styled("   CANVAS",p.muted)
+                        tool(mut v,p,s,"select","Select")
+                        tool(mut v,p,s,"pan","Pan")
+                        tool(mut v,p,s,"crop","Crop")
+                        v.label_styled("   DRAW",p.muted)
+                        tool(mut v,p,s,"arrow","Arrow")
+                        tool(mut v,p,s,"line","Line")
+                        tool(mut v,p,s,"rect","Rectangle")
+                        tool(mut v,p,s,"ellipse","Ellipse")
+                        tool(mut v,p,s,"text","Text")
+                        tool(mut v,p,s,"highlight","Highlight")
+                        v.label_styled("   MASK",p.muted)
+                        tool(mut v,p,s,"blur","Blur")
+                        tool(mut v,p,s,"pixel","Pixelate")
+                        tool(mut v,p,s,"redact","Redact")
+                    }
+                }
+                v.col("workspace",ui.Box { h:.Fill,style:p.mat,align:.Center,justify:.Center }) { mut v =>
+                    if !s.texture.is_none() {
+                        v.image("image",s.shown,s.texture)
+                        v.on_drag { ev => .Some(Msg.Drag(ev)) }
+                    } else { v.label_styled("Preparing preview…",p.muted) }
+                }
+                inspector(mut v,s,p)
+            }
+        } else {
+            v.col("empty",ui.Box { h:.Fill,align:.Center,justify:.Center,gap:16.0,style:p.mat }) { mut v =>
+                v.label_styled("Take a shot. Make it bloody beautiful.",p.title)
+                v.button_styled("pick","Open image or project",p.accent,.Action("open"))
+                v.label_styled("PNG   /   JPEG   /   .shot",p.muted)
+            }
+        }
+        v.row("bottom",ui.Box { pad:ui.Insets.xy(16.0,10.0),..strip() }) { mut v =>
+            if loaded {
+                btn(mut v,p,"undo","Undo")
+                btn(mut v,p,"redo","Redo")
+                v.label_styled("    ${s.output.w} × ${s.output.h} px",p.muted)
+            }
+            v.text_box("status","    ${s.status}",.Fill,.Hug,p.muted)
+            if s.hot { v.label_styled("⌥⇧⌘S   Region    ",p.muted) }
+            if loaded {
+                btn(mut v,p,"zoom-","−")
+                btn(mut v,p,"fit","Fit   ${(s.scale*100.0).to_i64()}%")
+                btn(mut v,p,"zoom+","+")
+            }
+        }
+    }
+}

@@ -1,0 +1,54 @@
+namespace bloodshot
+
+test "PNG roundtrip preserves RGBA, including fractional alpha" {
+    let source = image.Image { w: 1, h: 2, pixels: [12, 34, 56, 128, 22, 44, 88, 255] }
+    let bytes = encode(source, false)?
+    let loaded = decode(bytes)?
+    assert loaded.w == 1 && loaded.h == 2
+    assert std.bytes.eq(source.pixels, loaded.pixels)
+}
+
+test "JPEG flattening does not reveal RGB under transparent pixels" {
+    let source = image.Image { w: 1, h: 1, pixels: [1, 2, 3, 0] }
+    let bytes = encode(source, true)?
+    let loaded = decode(bytes)?
+    assert loaded.w == 1 && loaded.h == 1 && loaded.pixels[3] == 255
+    for i in 0..3 { assert loaded.pixels[i] >= 253 }
+}
+
+test "Invalid headers, invalid pixel buffers and oversized images fail" {
+    assert (try decode(b"")).is_err()
+    assert (try decode(b"\xff\xd8garbage")).is_err()
+    assert (try decode(b"\x89PNG\r\n\x1a\n")).is_err()
+    let source = image.Image { w: 2, h: 1, pixels: [1, 2, 3, 4] }
+    assert (try encode(source, false)).is_err()
+    let wide = image.Image { w: 16385, h: 1, pixels: Vec.filled(16385 * 4, 255) }
+    let data = image.png_encode(wide)?
+    assert (try decode(data)) is .Err(.PixelLimit { w: 16385, h: 1 })
+    assert (try dimensions(8192, 8192)) is .Err(.PixelLimit { w: 8192, h: 8192 })
+}
+
+test "Redacted secrets cannot affect PNG or JPEG bytes after blur and resampling" {
+    let a = image.Image { w: 12, h: 12, pixels: Vec.filled(576, 255) }
+    let b = image.Image { w: 12, h: 12, pixels: Vec.filled(576, 255) }
+    for y in 3..9 {
+        for x in 3..9 {
+            let at = (y * 12 + x) * 4
+            b.pixels[at] = 9
+            b.pixels[at + 1] = 127
+            b.pixels[at + 3] = 222
+        }
+    }
+    let state = Edit {
+        w: 12, h: 12, width: 9, height: 7,
+        marks: [
+            Mark { kind: "blur", x: 0, y: 0, x2: 12, y2: 12 },
+            Mark { kind: "redact", x: 9, y: 9, x2: 3, y2: 3 },
+        ],
+    }
+    let redacted = render(a, state)
+    let changed = render(b, state)
+    for jpeg in [false, true] {
+        assert encode(redacted, jpeg)? == encode(changed, jpeg)?
+    }
+}

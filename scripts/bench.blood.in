@@ -1,0 +1,32 @@
+namespace bloodshot
+
+pub fn main() fails { image.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args[0] == "prepare" {
+            let src = load("terminal.png")?
+            save("4k.png", image.resize(src, 3840, 2160)?, false)?
+            save("5k.png", image.resize(src, 5120, 2880)?, false)?
+            return
+        }
+        let start = std.sys.Clock.now()
+        let src = load(args[0])?
+        let loaded = std.sys.Clock.now()
+        let w = src.w.to_i64()
+        let h = src.h.to_i64()
+        let state = Edit {
+            w, h, width: w, height: h, padding: 48, radius: 24, shadow: 24,
+            marks: [
+                Mark { kind: "redact", x: w / 32, y: h * 68 / 100, x2: w / 4, y2: h * 75 / 100 },
+                Mark { kind: "arrow", x: w * 3 / 4, y: h / 4, x2: w * 53 / 100, y2: h * 43 / 100, size: 12 },
+            ],
+        }
+        let output = render(src, state)
+        let edited = std.sys.Clock.now()
+        save("out.png", output, false)?
+        let png = std.sys.Clock.now()
+        save("out.jpg", output, true)?
+        let jpg = std.sys.Clock.now()
+        std.sys.Stdio.write_out("$w,$h,${loaded-start},${edited-loaded},${png-edited},${jpg-png}\n")?
+    }
+}

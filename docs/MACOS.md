@@ -1,0 +1,19 @@
+# Apple Silicon validation
+
+**Startup confirmed on macOS.** The checks below are still pending. The Linux tests exercise a memory clipboard and the capture argument whitelist. They never call a screen capture tool. Check each item below on Apple Silicon before shipping.
+
+## Host contract
+
+- Blood's [ui.desktop](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/ui/desktop) owns the native panels and pasteboard. On macOS it reads PNG or converts TIFF. Clipboard PNGs are limited to 64 MiB by that package. Its Linux host returns Unsupported, so the file pickers use `/usr/bin/zenity` there. Image clipboard support requires macOS.
+- [ui.Window](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/ui/window/shell.blood) can register global keys through the macOS host's Carbon API. Check the registration result because another app may own the chord. The delivered `KeyIn.Hotkey` binds by ID with empty modifiers. Closing the window unregisters its shortcuts. Blood 0.0.28 [reserves the file drop capability](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/ui/phase0_contract_tests.blood). Use Open or Paste.
+- `platform.blood` invokes Apple's `/usr/sbin/screencapture` directly with separate arguments. The full-screen mode selects the main display with `-m`. Region and window use `-i -s` and `-i -w`. See `man screencapture` on the test Mac. macOS handles selection and permissions. No keystroke injection, Accessibility permission, shell scripts or third-party capture services are required.
+- The utility writes one PNG under a new mode-0700 directory in the temporary directory. Blood reads up to 160 MiB and requests directory removal on return, including cancellation. A crash or cleanup error can leave a hidden `.bloodshot.blood-tmp-*` directory. Failures and cancellation both return an empty array. Capture is synchronous, so the editor waits for selection to finish.
+
+## Manual test matrix
+
+1. Confirm `uname -m` prints `arm64`. Record `sw_vers` and `blood --version`. Build from the repository root using the README. Use a harmless test window with a unique, visible pattern.
+2. Launch with Screen & System Audio Recording permission off. Verify no capture, permission prompt or clipboard change on startup. Trigger a region capture and decline access if prompted. Check whether macOS restricts content or the action fails. A failed selection must leave the current image intact. Record the responsible process shown by System Settings, which may be the launching terminal.
+3. Enable only the requested recording permission in System Settings → Privacy & Security. Restart the affected process if prompted. Keep Accessibility disabled. Test the main display with a second display attached, drag a region on each display, then select just the test window. Check the actual result for included editor windows or obscured content. Check pixel dimensions against a system screenshot at the same display scale.
+4. Press Escape in both interactive modes. Verify no stale capture, no replacement of the current image, and no new capture directories left under `$TMPDIR`. Repeat with a global shortcut while another application has focus if the shortcut is registered. Quit and verify the binding is released.
+5. Open PNG and JPEG files from paths with spaces and non-ASCII characters. Cancel save and verify no file changed. Paste an image copied from Preview, draw an opaque redaction, copy the result and use File → New from Clipboard in Preview. Verify the covered pixels stay opaque after PNG export and reopening. Editable projects may retain original content. Never share them as redacted images.
+6. Check the header at 1× and 2× in light and dark mode. With the window out of full screen, the three AppKit controls should sit entirely to the left of the drop. Verify all three buttons work and that Open and Export remain reachable at the default width.

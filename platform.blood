@@ -1,0 +1,90 @@
+namespace bloodshot
+
+// ui.desktop on Linux currently reports Unsupported. Use a graphical picker
+// when installed and pass arguments directly, never through a shell.
+priv fn linux_picker(name: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/zenity")
+    std.sys.arg(mut cmd, "--file-selection")
+    if !name.is_empty() {
+        std.sys.arg(mut cmd, "--save")
+        std.sys.arg(mut cmd, "--confirm-overwrite")
+        std.sys.arg(mut cmd, "--filename=$name")
+    }
+    let output: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(result) = output else { return "" }
+    let path = result.stdout
+    if path.ends_with("\n") { return path[0..path.len() - 1].clone() }
+    path
+}
+
+pub fn pick_open() -> str needs { ui.desktop.Host, std.sys.Process } {
+    if std.os.linux() { return linux_picker("") }
+    let .Ok(.Some(paths)) = try ui.desktop.open_files(ui.desktop.OpenFileOptions {
+        title: .Some("Open image or project")
+    }) else { return "" }
+    paths.get_cloned(0) ?? ""
+}
+
+pub fn pick_save(filename: str) -> str needs { ui.desktop.Host, std.sys.Process } {
+    if std.os.linux() { return linux_picker(filename) }
+    let .Ok(.Some(path)) = try ui.desktop.save_file(ui.desktop.SaveFileOptions {
+        default_name: .Some(filename.clone())
+    }) else { return "" }
+    path
+}
+
+pub fn paste_png() -> Vec<u8> needs { ui.desktop.Host } {
+    let .Ok(.Some(bytes)) = try ui.desktop.clipboard_read_png() else { return [] }
+    bytes
+}
+
+pub fn copy_png(png: Vec<u8>) -> bool needs { ui.desktop.Host } {
+    (try ui.desktop.clipboard_write_png(png)).is_ok()
+}
+
+test "clipboard round trip and absent payload through the desktop service" {
+    provide { ui.desktop.Host.Memory } {
+        assert paste_png().is_empty()
+        assert !copy_png([])
+        let payload: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+        assert copy_png(payload)
+        assert paste_png() == payload
+    }
+}
+
+// Called exclusively by explicit UI actions. -m restricts full-screen to
+// the main display. In interactive modes macOS owns selection and Escape.
+priv fn capture_args(mode: str) -> Vec<str> {
+    match mode {
+        "full" => ["-m"],
+        "region" => ["-i", "-s"],
+        "window" => ["-i", "-w"],
+        _ => [],
+    }
+}
+
+pub fn capture_png(mode: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let args = capture_args(mode)
+    if !std.os.macos() || args.is_empty() { return [] }
+    // TempDir creates an exclusive 0700 directory under the user's TMPDIR.
+    let .Ok(dir) = try std.r#test.TempDir.with_prefix("bloodshot") else { return [] }
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = std.path.join(dir.path(), "capture.png")
+    let cmd = std.sys.command("/usr/sbin/screencapture")
+    std.sys.arg(mut cmd, "-t")
+    std.sys.arg(mut cmd, "png")
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.arg(mut cmd, path)
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if result.is_none() { return [] }
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(path, 160 * 1024 * 1024) else { return [] }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+test "capture mode whitelist never defaults to a screenshot" {
+    assert capture_args("full") == ["-m"]
+    assert capture_args("region") == ["-i", "-s"]
+    assert capture_args("window") == ["-i", "-w"]
+    assert capture_args("").is_empty()
+    assert capture_args("-c").is_empty()
+}

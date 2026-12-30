@@ -1,0 +1,131 @@
+namespace bloodshot
+
+@derive(std.Json, Eq)
+pub struct Mark {
+ kind: str,
+ x: i64, y: i64, x2: i64, y2: i64,
+ size: i64 = 6, color: u32 = 0xff3355, text: str = "",
+}
+
+@derive(std.Json, Eq)
+pub struct Edit {
+ x: i64 = 0, y: i64 = 0, w: i64, h: i64,
+ width: i64, height: i64,
+ padding: i64 = 0, radius: i64 = 0, shadow: i64 = 0, frame: i64 = 0,
+ bg: u32 = 0xff836c, end: u32 = 0x932055,
+ marks: Vec<Mark> = [],
+}
+
+pub fn fresh(w: i64, h: i64) -> Edit {
+    Edit { w, h, width: w, height: h }
+}
+
+pub fn valid(e: Edit, sw: i64, sh: i64) -> bool {
+    if e.x < 0 || e.y < 0 || e.w < 1 || e.h < 1 || e.x > sw - e.w || e.y > sh - e.h { return false }
+    if e.padding < 0 || e.padding > 512 || e.frame < 0 || e.frame > 128 ||
+        e.radius < 0 || e.radius > 512 || e.shadow < 0 || e.shadow > 256 ||
+        e.width < 1 || e.height < 1 || e.width > 16384 || e.height > 16384 { return false }
+    let w = e.width + 2 * e.padding
+    let h = e.height + 2 * e.padding + e.frame
+    if w > 16384 || h > 16384 || w * h > 32000000 || e.marks.len() > 512 { return false }
+    for m in e.marks {
+        if m.x < 0 || m.x > sw || m.y < 0 || m.y > sh || m.x2 < 0 || m.x2 > sw ||
+           m.y2 < 0 || m.y2 > sh || m.size < 1 || m.size > 128 || m.text.len() > 512 { return false }
+        match m.kind {
+            "rect" | "ellipse" | "line" | "arrow" | "text" | "pixel" | "blur" | "highlight" | "redact" => {}
+            _ => return false
+        }
+    }
+    true
+}
+
+pub struct History {
+    edit: Edit,
+    past: Vec<Edit> = [],
+    future: Vec<Edit> = [],
+}
+
+pub fn History.commit(mut h: History, move e: Edit) {
+    if e == h.edit { return }
+    if h.past.len() == 64 { h.past = h.past.slice(1,64) }
+    h.past.push(h.edit.clone())
+    h.edit = move e
+    h.future.clear()
+}
+
+pub fn History.step(mut h: History, redo: bool) {
+    if redo {
+        let .Ok(e) = try h.future.pop() else { return }
+        h.past.push(h.edit.clone())
+        h.edit = move e
+    } else {
+        let .Ok(e) = try h.past.pop() else { return }
+        h.future.push(h.edit.clone())
+        h.edit = move e
+    }
+}
+
+pub struct Document { src: image.Image, edit: Edit }
+
+pub fn pack(src: image.Image, e: Edit) -> Vec<u8> fails { image.Error } {
+    let png = encode(src,false)?
+    let b = std.bytes.Bytes.new()
+    b.push_str("BLOODSHOT1\n")
+    b.push_str(std.json.encode(e))
+    b.push_byte(10)
+    b.push_bytes(png)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn unpack(data: [u8]) -> Document fails { image.Error } {
+    if data.len() < 12 || !std.bytes.eq(data[0..11], b"BLOODSHOT1\n") { fail .Malformed }
+    let i: u64 = 11
+    while i < data.len() && data[i] != 10 {
+        i += 1
+        if i > 2000000 { fail .Malformed }
+    }
+    if i == data.len() { fail .Malformed }
+    let .Ok(json) = try std.text.from_utf8_slice(data[11..i]) else { fail .Malformed }
+    let .Ok(edit) = try std.json.decode<Edit>(json) else { fail .Malformed }
+    let src = decode(data[i+1..data.len()])?
+    if !valid(edit,src.w.to_i64(),src.h.to_i64()) { fail .Malformed }
+    Document { src: move src, edit: move edit }
+}
+
+pub fn hit(e: Edit, x: i64, y: i64) -> i64 {
+    let i = e.marks.len()
+    while i > 0 {
+        i -= 1
+        let m = e.marks[i]
+        if x >= std.num.min(m.x,m.x2)-4 && x <= std.num.max(m.x,m.x2)+4 &&
+           y >= std.num.min(m.y,m.y2)-4 && y <= std.num.max(m.y,m.y2)+4 { return i.to_i64() }
+    }
+    -1
+}
+
+pub fn source_coord(delta: f32, scale: f32, inset: i64, offset: i64, extent: i64, resized: i64) -> i64 {
+    let t = (delta / scale - inset.to_f32()) * extent.to_f32() / resized.to_f32()
+    offset + std.num.clamp((t + 0.5).to_i64(),0,extent)
+}
+
+test "Retina and zoom invert padding, crop and resample" {
+    assert source_coord(140.0,2.0,20,15,200,100) == 115
+    assert source_coord(35.0,0.5,20,15,200,100) == 115
+}
+
+test "editable project and history preserve reversed arrow" {
+    let h = History { edit: fresh(2,1) }
+    let e = h.edit.clone()
+    e.marks.push(Mark { kind:"arrow", x:2, y:1, x2:0, y2:0 })
+    h.commit(e.clone())
+    h.step(false)
+    assert h.edit.marks.is_empty()
+    h.step(true)
+    assert hit(h.edit,1,1) == 0
+    let src = image.Image { w:2, h:1, pixels:[1,2,3,255,4,5,6,255] }
+    let doc = unpack(pack(src,h.edit)?)?
+    assert doc.edit == e && doc.src.pixels == src.pixels
+    h.step(false)
+    h.commit(fresh(1,1))
+    assert h.future.is_empty()
+}

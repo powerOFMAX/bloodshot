@@ -1,0 +1,44 @@
+namespace bloodshot
+
+priv const INPUT_LIMIT: u64 = 160 * 1024 * 1024
+
+priv fn dimensions(w: u32, h: u32) fails { image.Error } {
+    if w == 0 || h == 0 { fail image.Error.Malformed }
+    if w > 16384 || h > 16384 || w.to_u64() * h.to_u64() > image.DEFAULT_MAX_PIXELS {
+        fail image.Error.PixelLimit { w, h }
+    }
+}
+
+pub fn decode(data: [u8]) -> image.Image fails { image.Error } {
+    if data.len() > INPUT_LIMIT { fail image.Error.Unsupported }
+    if data.len() < 8 { fail image.Error.Malformed }
+    if !std.bytes.eq(data[0..8], b"\x89PNG\r\n\x1a\n") && !(data[0] == 255 && data[1] == 216) {
+        fail image.Error.Unsupported
+    }
+    let caps = image.Caps.default()
+    let header = image.inspect(data, caps)?
+    dimensions(header.w, header.h)?
+    image.decode(data, caps)?
+}
+
+/// Encode only the flattened rendered pixels. Never propagate original chunks,
+/// thumbnails or tags. Matte JPEG explicitly as its encoder ignores alpha.
+pub fn encode(img: image.Image, jpeg: bool) -> Vec<u8> fails { image.Error } {
+    dimensions(img.w, img.h)?
+    if img.pixels.len() != img.w.to_u64() * img.h.to_u64() * 4 { fail image.Error.Malformed }
+    if jpeg {
+        let flat = image.flatten_rgba(img, 0xffffff)?
+        return image.jpeg_encode(flat, 94)?
+    }
+    image.png_encode(img)?
+}
+
+pub fn load(path: str) -> image.Image needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, INPUT_LIMIT)?
+    decode(bytes.view_of())?
+}
+
+pub fn save(path: str, img: image.Image, jpeg: bool) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let bytes = encode(img, jpeg)?
+    std.sys.Fs.write_atomic(path, bytes)?
+}

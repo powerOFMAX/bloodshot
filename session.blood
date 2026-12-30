@@ -1,0 +1,168 @@
+namespace bloodshot
+
+priv fn install(mut s: Studio, move doc: Document) {
+    s.src = move doc.src
+    s.history = History { edit:move doc.edit }
+    s.selected = -1
+    s.draft = .None
+    s.dirty = true
+    s.modified = false
+    s.width_entry = ""
+    s.status = "Ready"
+    fit(mut s)
+}
+
+priv fn open_bytes(mut s: Studio, bytes: [u8]) {
+    if bytes.len() >= 11 && std.bytes.eq(bytes[0..11],b"BLOODSHOT1\n") {
+        let .Ok(doc) = try unpack(bytes) else { s.status = "Invalid project"; return }
+        install(mut s,move doc)
+    } else {
+        let .Ok(src) = try decode(bytes) else { s.status = "Invalid or oversized image"; return }
+        let edit = fresh(src.w.to_i64(),src.h.to_i64())
+        install(mut s,Document { src:move src,edit:move edit })
+    }
+}
+
+priv fn open_path(mut s: Studio, path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    let .Ok(data) = try std.sys.Fs.read_regular_bounded(path,INPUT_LIMIT+2000000) else {
+        s.status = "Cannot read file"
+        return
+    }
+    open_bytes(mut s,data)
+}
+
+priv fn flatten(mut s: Studio) {
+    if s.dirty {
+        s.output = render(s.src,s.history.edit)
+        s.dirty = false
+        s.refresh = true
+    }
+}
+
+priv fn action(mut s: Studio, cmd: str, confirmed: bool) needs { ui.desktop.Host, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if !confirmed && s.modified && (cmd == "open" || cmd == "paste" || cmd == "full" || cmd == "region" || cmd == "window" || cmd == "quit") {
+        s.pending = cmd.clone()
+        return
+    }
+    match cmd {
+        "quit" => { s.quit = true; return }
+        "theme" => { s.light = !s.light; return }
+        "open" => { open_path(mut s,pick_open()); return }
+        "paste" => { open_bytes(mut s,paste_png()); return }
+        "full" | "region" | "window" => {
+            let bytes = capture_png(cmd)
+            if bytes.is_empty() { s.status = "Capture cancelled or unavailable"; return }
+            open_bytes(mut s,bytes)
+            return
+        }
+        _ => {}
+    }
+    if s.src.w == 0 { return }
+    match cmd {
+        "copy" => {
+            flatten(mut s)
+            let .Ok(data) = try encode(s.output,false) else { s.status = "Encode failed"; return }
+            s.status = if copy_png(data) { "Copied PNG" } else { "Clipboard unavailable" }
+        }
+        "shot" | "png" | "jpg" => {
+            let path = pick_save("BloodShot.$cmd")
+            if path.is_empty() { return }
+            if cmd == "shot" {
+                if !path.ends_with(".shot") { s.status = "Use .shot for private projects"; return }
+                let .Ok(data) = try pack(s.src,s.history.edit) else { s.status = "Project too large"; return }
+                s.status = if (try std.sys.Fs.write_atomic(path,data)).is_ok() { s.modified = false; "Saved with original • Private" } else { "Write failed" }
+            } else {
+                flatten(mut s)
+                let saved: Option<()> = try save(path,s.output,cmd == "jpg")
+                s.status = if saved.is_some() { "Exported $cmd" } else { "Export failed" }
+            }
+        }
+        _ => adjust(mut s,cmd)
+    }
+}
+
+priv fn update(mut s: Studio, move msg: Msg) needs { ui.desktop.Host, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if !s.pending.is_empty() {
+        let pending = s.pending.clone()
+        s.pending = ""
+        if msg is .Action(choice) && choice == "discard" {
+            action(mut s,pending,true)
+        }
+        return
+    }
+    match move msg {
+        .Width(t) => { if t.len() <= 5 { s.width_entry = move t } }
+        .Action(cmd) => action(mut s,cmd,false)
+        .Drag(d) => gesture(mut s,d)
+        .Tool(t) => {
+            s.tool = move t
+            s.draft = .None
+            if s.tool != "resize" && s.tool != "select" { s.selected = -1 }
+            s.refresh = true
+        }
+        .Color(c) => {
+            s.color = c
+            if selected(s) {
+                let e = s.history.edit.clone()
+                e.marks[s.selected.to_u64()].color = c
+                commit_edit(mut s,move e)
+            }
+        }
+        .Label(t) => {
+            if t.len() > 512 { return }
+            s.label = move t
+            if selected(s) && s.history.edit.marks[s.selected.to_u64()].kind == "text" {
+                let e = s.history.edit.clone()
+                e.marks[s.selected.to_u64()].text = s.label.clone()
+                commit_edit(mut s,move e)
+            }
+        }
+    }
+}
+
+// Paint selection feedback into a disposable viewport. Exports only see output.
+priv fn dash(mut pic: image.Image,x:i64,y:i64) {
+    if x < 0 || y < 0 || x >= pic.w.to_i64() || y >= pic.h.to_i64() { return }
+    let c: u8 = if (x+y)%12 < 6 { 255 } else { 0 }
+    let n = (y.to_u64()*pic.w.to_u64()+x.to_u64())*4
+    pic.pixels[n] = c
+    pic.pixels[n+1] = c
+    pic.pixels[n+2] = c
+}
+
+priv fn outline(mut pic:image.Image,s:Studio,m:Mark) {
+    let e = s.history.edit
+    let x = e.padding - s.ox
+    let y = e.padding + e.frame - s.oy
+    let l = x + (std.num.min(m.x,m.x2)-e.x)*e.width/e.w
+    let r = x + (std.num.max(m.x,m.x2)-e.x)*e.width/e.w
+    let t = y + (std.num.min(m.y,m.y2)-e.y)*e.height/e.h
+    let b = y + (std.num.max(m.y,m.y2)-e.y)*e.height/e.h
+    let thick = std.num.clamp((1.5/s.scale).to_i64(),1,16)
+    for j in 0..thick {
+        for i in std.num.max(0,l)..std.num.min(pic.w.to_i64(),r+1) {
+            dash(mut pic,i,t+j)
+            dash(mut pic,i,b-j)
+        }
+        for i in std.num.max(0,t)..std.num.min(pic.h.to_i64(),b+1) {
+            dash(mut pic,l+j,i)
+            dash(mut pic,r-j,i)
+        }
+    }
+}
+
+priv fn preview(mut s: Studio) -> image.Image {
+    let w = s.output.w.to_i64()
+    let h = s.output.h.to_i64()
+    s.scale = s.zoom * std.num.min(s.area.w/w.to_f32(),s.area.h/h.to_f32())
+    let a = std.num.clamp((s.area.w/s.scale+0.01).to_i64(),1,w)
+    let b = std.num.clamp((s.area.h/s.scale+0.01).to_i64(),1,h)
+    s.ox = std.num.clamp(s.ox,0,w-a)
+    s.oy = std.num.clamp(s.oy,0,h-b)
+    s.shown = ui.Size { w:a.to_f32()*s.scale,h:b.to_f32()*s.scale }
+    let pic = image.crop(s.output,image.Rect { x:s.ox.to_u32(), y:s.oy.to_u32(), w:a.to_u32(),h:b.to_u32() }) ?? s.output.clone()
+    if s.draft is .Some(m) { outline(mut pic,s,m) }
+    else if selected(s) { outline(mut pic,s,s.history.edit.marks[s.selected.to_u64()]) }
+    move pic
+}

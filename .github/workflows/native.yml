@@ -1,0 +1,23 @@
+name: Apple Silicon
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned compiler
+        run: |
+          test "$(uname -m)" = arm64
+          cd "$RUNNER_TEMP"
+          curl -fLsS https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-macos-arm64.tar.gz -o compiler.tgz
+          echo "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1  compiler.tgz" | shasum -a 256 -c -
+          mkdir sdk
+          tar xzf compiler.tgz -C sdk
+          echo "$RUNNER_TEMP/sdk" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood test
+      - run: blood lint
+      - run: blood build --release -o BloodShot

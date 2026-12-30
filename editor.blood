@@ -1,0 +1,212 @@
+namespace bloodshot
+
+pub enum Msg {
+    Action(str)
+    Tool(str)
+    Color(u32)
+    Label(str)
+    Width(str)
+    Drag(ui.DragEvent)
+}
+
+pub struct Studio {
+    src: image.Image = image.Image { w:0, h:0, pixels:[] },
+    output: image.Image = image.Image { w:0, h:0, pixels:[] },
+    history: History = History { edit: Edit { w:1, h:1, width:1, height:1 } },
+    tool: str = "arrow", label: str = "Note", color: u32 = 0xff244d, size: i64 = 6,
+    selected: i64 = -1,
+    draft: Option<Mark> = .None,
+    zoom: f32 = 1.0, scale: f32 = 1.0,
+    sx: i64 = 0, sy: i64 = 0, ox: i64 = 0, oy: i64 = 0,
+    area: ui.Size = ui.Size { w:840.0, h:560.0 },
+    shown: ui.Size = ui.Size { w:1.0, h:1.0 },
+    texture: ui.ImageId = ui.ImageId { raw:0 },
+    light: bool = false, dirty: bool = false, refresh: bool = false,
+    status: str = "Open a PNG, JPEG or .shot project",
+    hot: bool = false,
+    width_entry: str = "",
+    modified: bool = false,
+    pending: str = "",
+    quit: bool = false,
+}
+
+priv fn fit(mut s: Studio) {
+    s.zoom = 1.0
+    s.ox = 0
+    s.oy = 0
+    s.refresh = true
+}
+
+priv fn commit_edit(mut s: Studio, move e: Edit) {
+    if !valid(e,s.src.w.to_i64(),s.src.h.to_i64()) {
+        s.status = "Outside image limits"
+        s.selected = -1
+        return
+    }
+    if s.history.edit == e { return }
+    s.modified = true
+    s.width_entry = ""
+    s.history.commit(move e)
+    s.dirty = true
+    s.status = "Edited"
+}
+
+priv fn selected(s: Studio) -> bool {
+    s.selected >= 0 && s.selected.to_u64() < s.history.edit.marks.len()
+}
+
+priv fn gesture(mut s: Studio, d: ui.DragEvent) {
+    let e = s.history.edit.clone()
+    let k = s.scale
+    if d.kind == .Start {
+        s.sx = s.ox
+        s.sy = s.oy
+    }
+    s.refresh = true
+    if s.tool == "pan" {
+        s.ox = s.sx - ((d.x-d.start_x)/k).to_i64()
+        s.oy = s.sy - ((d.y-d.start_y)/k).to_i64()
+        return
+    }
+    let a = s.ox.to_f32()*k-d.rect.x
+    let b = s.oy.to_f32()*k-d.rect.y
+    let x = source_coord(d.start_x+a,k,e.padding,e.x,e.w,e.width)
+    let y = source_coord(d.start_y+b,k,e.padding+e.frame,e.y,e.h,e.height)
+    let u = source_coord(d.x+a,k,e.padding,e.x,e.w,e.width)
+    let v = source_coord(d.y+b,k,e.padding+e.frame,e.y,e.h,e.height)
+    if d.kind == .Cancel { s.draft = .None; return }
+    let m = Mark { kind:s.tool.clone(), x,y,x2:u,y2:v,size:s.size,color:s.color,text:s.label.clone() }
+    if s.tool == "select" || s.tool == "resize" {
+        if d.kind == .Start && s.tool == "select" {
+            s.selected = hit(e,x,y)
+            if selected(s) {
+                let item = e.marks[s.selected.to_u64()]
+                s.label = item.text.clone()
+                s.color = item.color
+                s.size = item.size
+            }
+        }
+        if !selected(s) { s.status = "Select an annotation first"; return }
+        m = e.marks[s.selected.to_u64()].clone()
+        if s.tool == "resize" {
+            m.x2 = u
+            m.y2 = v
+        } else {
+            let dx = std.num.clamp(u-x,-std.num.min(m.x,m.x2),s.src.w.to_i64()-std.num.max(m.x,m.x2))
+            let dy = std.num.clamp(v-y,-std.num.min(m.y,m.y2),s.src.h.to_i64()-std.num.max(m.y,m.y2))
+            m.x += dx
+            m.x2 += dx
+            m.y += dy
+            m.y2 += dy
+        }
+    }
+    if d.kind != .End { s.draft = .Some(move m); return }
+    s.draft = .None
+    if s.tool == "select" || s.tool == "resize" {
+        e.marks[s.selected.to_u64()] = move m
+    } else if s.tool == "crop" {
+        if x == u || y == v { return }
+        e.x = std.num.min(x,u)
+        e.y = std.num.min(y,v)
+        e.w = std.num.max(x,u)-e.x
+        e.h = std.num.max(y,v)-e.y
+        e.width = e.w
+        e.height = e.h
+        fit(mut s)
+        s.selected = -1
+        s.tool = "select"
+    } else {
+        if x == u && y == v { return }
+        if (x == u || y == v) && m.kind != "line" && m.kind != "arrow" { return }
+        s.selected = e.marks.len().to_i64()
+        e.marks.push(move m)
+    }
+    commit_edit(mut s,move e)
+}
+
+priv fn adjust(mut s: Studio, cmd: str) {
+    let e = s.history.edit.clone()
+    let sign: i64 = if cmd.ends_with("-") { -1 } else { 1 }
+    match cmd {
+        "undo" | "redo" => {
+            if (cmd == "redo" && s.history.future.is_empty()) || (cmd == "undo" && s.history.past.is_empty()) { return }
+            s.history.step(cmd == "redo")
+            s.modified = true
+            s.width_entry = ""
+            s.dirty = true
+            s.selected = -1
+            s.status = cmd.clone()
+            return
+        }
+        "fit" => { fit(mut s); return }
+        "zoom+" | "zoom-" => {
+            let z = std.num.clamp(s.zoom * (if sign > 0 { 1.25 } else { 0.8 }),1.0,32.0)
+            s.ox += ((1.0-s.zoom/z)*s.area.w/(2.0*s.scale)+sign.to_f32()*0.5).to_i64()
+            s.oy += ((1.0-s.zoom/z)*s.area.h/(2.0*s.scale)+sign.to_f32()*0.5).to_i64()
+            s.zoom = z
+            s.refresh = true
+            return
+        }
+        "delete" => {
+            if !selected(s) { return }
+            let keep: Vec<Mark> = []
+            for i in 0..e.marks.len() { if i != s.selected.to_u64() { keep.push(e.marks[i].clone()) } }
+            e.marks = move keep
+            s.selected = -1
+        }
+        "stroke+" | "stroke-" => {
+            s.size = std.num.clamp(s.size+sign*2,1,128)
+            if !selected(s) { return }
+            e.marks[s.selected.to_u64()].size = s.size
+        }
+        "padding+" | "padding-" => e.padding = std.num.clamp(e.padding+sign*16,0,512)
+        "corner+" | "corner-" => e.radius = std.num.clamp(e.radius+sign*4,0,512)
+        "shadow+" | "shadow-" => e.shadow = std.num.clamp(e.shadow+sign*8,0,256)
+        "frame" => e.frame = if e.frame == 0 { 36 } else { 0 }
+        "solid" => { e.bg = s.color; e.end = s.color }
+        "ember" => { e.bg = 0xff9664; e.end = 0xb60d52 }
+        "dusk" => { e.bg = 0x96edff; e.end = 0x5435c7 }
+        "auto" => { e.padding = 80; e.radius = 24; e.shadow = 40 }
+        "plain" => { e.padding = 0; e.radius = 0; e.shadow = 0; e.frame = 0 }
+        "original" => { e.width = e.w; e.height = e.h }
+        "scale+" | "scale-" | "apply" | "1200" | "1600" => {
+            let nw = match cmd {
+                "apply" => {
+                    let value = std.num.parse_i64(s.width_entry) ?? 0
+                    if value < 1 || value > 16384 { s.status = "Width must be 1–16384"; return }
+                    value
+                }
+                "1200" => 1200 - e.padding*2
+                "1600" => 1600 - e.padding*2
+                "scale+" => e.width + std.num.max(1,e.width/4)
+                _ => std.num.max(1,e.width*4/5)
+            }
+            e.width = nw
+            e.height = std.num.max(1,(nw*e.h+e.w/2)/e.w)
+        }
+        _ => return
+    }
+    if e.padding == 0 && (cmd == "solid" || cmd == "ember" || cmd == "dusk" || cmd == "shadow+") {
+        e.padding = 48
+    }
+    commit_edit(mut s,move e)
+}
+
+test "resize, move, remove and undo a selected mark" {
+    let s = Studio {}
+    s.src = image.Image { w:100,h:100,pixels:Vec.filled(40000,255) }
+    s.history.edit = fresh(100,100)
+    let d = ui.DragEvent { kind:.End, start_x:10.0,start_y:10.0,x:20.0,y:30.0,dx:10.0,dy:20.0,rect:ui.Rect.new(0.0,0.0,100.0,100.0) }
+    gesture(mut s,d)
+    s.tool = "select"
+    gesture(mut s,d)
+    assert s.history.edit.marks[0].x == 20
+    s.tool = "resize"
+    d.x = 80.0
+    gesture(mut s,d)
+    assert s.history.edit.marks[0].x2 == 80
+    adjust(mut s,"delete")
+    assert s.history.edit.marks.is_empty()
+    adjust(mut s,"undo")
+    assert s.history.edit.marks.len() == 1
+}
